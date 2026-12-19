@@ -407,3 +407,30 @@ for SUSFS_SRC in fs/proc/task_mmu.c fs/namespace.c; do
     exit 1
   fi
 done
+
+# ============================================================
+# v5（2026-12-19）: fake status 页归一为 stock 基线（access seqno 修复）
+# 背景：SUSFS 在 security/selinux/status.c 的 ksu-domain 分支只写 policyload、
+# 跳过 seqlock sequence++ → 真实页 sequence=0 / policyload=N；SukiSU 的
+# initialize_fake_status() 只在 ksu_late_loaded 时才归一 → app 读
+# /sys/fs/selinux/status 得 0/N，与 /sys/fs/selinux/access 的 avd.seqno=1
+# 交叉比对命中春秋「access seqno」。本段只改 app 侧 fake 页（不碰真实页与
+# seqlock），幂等；失败则显式报错退出，避免「绿了但没生效」。
+# ============================================================
+FAKE_STATUS_FIX="$SCRIPT_DIR/fake_status_stock.py"
+if [[ "$KSU_VARIANT" == SukiSU* ]]; then
+  if [[ -f "$FAKE_STATUS_FIX" ]]; then
+    echo "应用 fake status 页 stock 归一（access seqno 修复）..."
+    if python3 "$FAKE_STATUS_FIX" "$KERNEL_ROOT/KernelSU/kernel/feature/selinux_hide.c"; then
+      if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+        echo "" >> "$GITHUB_STEP_SUMMARY"
+        echo "> ✅ **fake status 页 stock 归一（v5）** 已应用：app 读 /sys/fs/selinux/status 归一为 stock（<6.10: sequence=0 / policyload=0）" >> "$GITHUB_STEP_SUMMARY"
+      fi
+    else
+      echo "::error::fake status 页 stock 归一失败（selinux_hide.c 锚点上下文不一致）"
+      exit 1
+    fi
+  else
+    echo "::warning title=fake status stock 归一已跳过::脚本缺失: $FAKE_STATUS_FIX"
+  fi
+fi
