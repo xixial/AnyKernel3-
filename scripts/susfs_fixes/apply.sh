@@ -29,6 +29,32 @@ if [[ ! "$CURRENT_SUB" =~ ^[0-9]+$ ]]; then
   CURRENT_SUB=99999
 fi
 
+# ---- susfs4ksu R28 getpriority/priority uid filter 开关归一化 ----
+# 旧版驱动未定义该选项，但无条件调用辅助函数，导致 clang 的未使用函数和
+# 隐式声明检查中断构建。仅为这些旧版保留 CONFIG_KSU_SUSFS 兜底；
+# 新版 SukiSU-Nova/BakaSU/FinaSU 已原生提供该选项，必须保留其独立开关。
+normalize_priority_uid_filter_guard() {
+  if grep -RqsE '^[[:space:]]*config[[:space:]]+KSU_SUSFS_PRIORITY_UID_FILTER([[:space:]]|$)' \
+    "$KERNEL_ROOT/KernelSU/kernel/Kconfig"; then
+    echo "驱动已原生支持 PRIORITY_UID_FILTER，保留独立配置"
+    return 0
+  fi
+
+  local f
+  # 主补丁中的 +#ifdef/+#endif 行（不触碰上下文行，hunk 行数不变，可正常应用）
+  [[ -f "$SUSFS_PATCH" ]] \
+    && sed -i -E '/^[+ ]*#[[:space:]]*(ifdef|ifndef|endif).*CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/ s/CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/CONFIG_KSU_SUSFS/' "$SUSFS_PATCH"
+  # 已拷贝进内核树的源码与头文件
+  for f in fs/susfs.c include/linux/susfs.h; do
+    [[ -f "$f" ]] || continue
+    sed -i -E '/^#[[:space:]]*(ifdef|ifndef|endif).*CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/ s/CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/CONFIG_KSU_SUSFS/' "$f"
+  done
+}
+
+normalize_priority_uid_filter_guard
+echo "已把 PRIORITY_UID_FILTER 开关归一化为 CONFIG_KSU_SUSFS"
+
+
 # 兼容缺少 VMA padding 接口的 5.10.66～209、5.15.74～144 和 6.1.25～68
 if grep -qF 'VMA_PAD_START(vma)' "$SUSFS_PATCH" \
   && ! grep -Rqs 'VMA_PAD_START' ./include/linux; then
@@ -127,6 +153,103 @@ fi
 # SUSFS_IS_INODE_* 隐式声明在 clang -Werror 处中断。按源码实际内容归一化补丁副本。
 echo "归一化 SUSFS 头文件上下文"
 python3 "$SCRIPT_DIR/normalize_trace_ctx.py" "$SUSFS_PATCH"
+
+# 5.10.275+ / 5.15.226+ LTS 在 vfs_statx() 的 vfs_getattr() 后新增了
+# `if (error) goto out_path;`，导致 SUSFS 主补丁中 vfs_statx() 的整段 hunk
+# 上下文失配被拒，进而让前一个 hunk 声明的 `fname` 触发 -Werror,-Wunused-variable，
+# 同时丢失 ksu_handle_stat 与 SUS_KSTAT 逻辑。按源码实际内容补齐该上下文行并重算 hunk 行数。
+normalize_stat_vfs_statx_hunk() {
+  python3 - "$SUSFS_PATCH" <<'PYEOF'
+import re
+import sys
+
+patch_path = sys.argv[1]
+try:
+    src = open("fs/stat.c", encoding="utf-8", errors="surrogateescape").read()
+except OSError:
+    raise SystemExit(0)
+
+m_src = re.search(
+    r"\terror = vfs_getattr\(&path, stat, request_mask, flags\);\n"
+    r"((?:[ \t]*\n|\tif \(error\)\n\t\tgoto [A-Za-z0-9_]+;\n)+)"
+    r"\tstat->mnt_id = real_mount\(path\.mnt\)->mnt_id;\n",
+    src,
+)
+if not m_src or "if (error)" not in m_src.group(1):
+    print("fs/stat.c vfs_statx 不含 vfs_getattr 错误早退，补丁无需归一化")
+    raise SystemExit(0)
+
+ctx_lines = [" " + l for l in m_src.group(1).splitlines()]
+
+with open(patch_path, encoding="utf-8", errors="surrogateescape") as f:
+    lines = f.read().splitlines()
+
+hdr = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+out = []
+cur_file = None
+updated = 0
+i = 0
+
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("+++ b/"):
+        cur_file = line[6:].split("\t")[0].strip()
+        out.append(line)
+        i += 1
+        continue
+
+    m = hdr.match(line)
+    if not m:
+        out.append(line)
+        i += 1
+        continue
+
+    j = i + 1
+    body = []
+    while j < len(lines) and not lines[j].startswith(("@@", "diff --git")):
+        body.append(lines[j])
+        j += 1
+
+    if cur_file == "fs/stat.c":
+        getattr_idx = next(
+            (k for k, l in enumerate(body)
+             if l == " \terror = vfs_getattr(&path, stat, request_mask, flags);"),
+            None,
+        )
+        mnt_idx = next(
+            (k for k, l in enumerate(body)
+             if l == " \tstat->mnt_id = real_mount(path.mnt)->mnt_id;"),
+            None,
+        )
+        if getattr_idx is not None and mnt_idx is not None and getattr_idx < mnt_idx:
+            between = body[getattr_idx + 1 : mnt_idx]
+            if not any(l[:1] == " " and "if (error)" in l for l in between):
+                k = getattr_idx + 1
+                while k < mnt_idx and body[k][:1] == " " and body[k][1:].strip() == "":
+                    k += 1
+                new_body = body[: getattr_idx + 1] + ctx_lines + body[k:]
+                old_cnt = sum(1 for l in new_body if l[:1] in (" ", "-"))
+                new_cnt = sum(1 for l in new_body if l[:1] in (" ", "+"))
+                tail = line[m.end() :]
+                line = "@@ -%s,%d +%s,%d @@%s" % (m.group(1), old_cnt, m.group(3), new_cnt, tail)
+                body = new_body
+                updated += 1
+
+    out.append(line)
+    out.extend(body)
+    i = j
+
+if updated:
+    with open(patch_path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+    print("fs/stat.c vfs_statx 补丁上下文已归一化（补入 %d 行 vfs_getattr 错误检查上下文）" % len(ctx_lines))
+else:
+    print("fs/stat.c vfs_statx 补丁上下文无需归一化")
+PYEOF
+}
+
+echo "归一化 fs/stat.c vfs_statx 上下文"
+normalize_stat_vfs_statx_hunk
 
 patch -p1 < "$SUSFS_PATCH" || true
 
