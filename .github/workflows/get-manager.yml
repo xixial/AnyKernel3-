@@ -92,10 +92,13 @@ jobs:
         continue-on-error: true
         run: |
           if [ "${{ inputs.kernelsu_variant }}" == "SukiSU" ]; then
-            echo "SukiSU..."
-            REPO="SukiSU-Ultra/SukiSU-Ultra"
-            KSUM="manager"
-          elif [ "${{ inputs.kernelsu_variant }}" == "BakaSU" ]; then
+            # 2026-12-19 移植上游：管理器改从 Codeberg manager-ci 取（新上游发布源），
+            # 内核提交对齐改由上游 Gitea API 查询；旧的 GitHub/Ultra 分发链已停更。
+            bash "$GITHUB_WORKSPACE/scripts/sukisu_manager.sh" "最新" KernelSU
+            exit 0
+          fi
+
+          if [ "${{ inputs.kernelsu_variant }}" == "BakaSU" ]; then
             echo "BakaSU..."
             REPO="Baka-SU/BakaSU"
             KSUM="manager"
