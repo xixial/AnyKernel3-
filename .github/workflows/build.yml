@@ -437,9 +437,9 @@ jobs:
               ;;
             "SukiSU")
               if [ "${{ inputs.enable_susfs }}" = "false" ]; then
-                BRANCH="-s main"
+                BRANCH="main"
               else
-                BRANCH="-s builtin"
+                BRANCH="builtin"
               fi
               ;;
             *)
@@ -455,7 +455,7 @@ jobs:
             if [ "$CUSTOM_ENABLED" == "true" ] && [ "$variant_input" == "SukiSU" ]; then
               SUKISU_COMMIT=$(grep "^sukisu=" "$CONFIG_FILE" | cut -d'=' -f2)
               if [ -n "$SUKISU_COMMIT" ]; then
-                BRANCH="-s $SUKISU_COMMIT"
+                BRANCH="$SUKISU_COMMIT"
                 echo "SukiSU 使用自定义提交: $SUKISU_COMMIT"
               fi
             fi
@@ -472,37 +472,92 @@ jobs:
           case "${{ inputs.ksu_variant }}" in
             "SukiSU")
               echo "添加 ${{ inputs.ksu_variant }}..."
-              curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash $BRANCH
-              # 内核侧 KSU 版本来源对齐官方最新上传 Manager 构建：
-              # SukiSU 版本号 = 40000 + REPO_BRANCH 指向分支的提交数 - 2815
-              #（main 分支定义在 kernel/Kbuild，builtin 分支定义在 kernel/Makefile，
-              #  优先 GitHub API，回退本地 rev-list）。将 REPO_BRANCH 改写为官方
-              # 构建提交，保证内核 KSU 版本与拉取的管理器安装包严格一致
-              if [ -n "$KSU_COMMIT" ] && [ "$BRANCH" != "-s main" ] && [ "$BRANCH" != "-s builtin" ]; then
-                echo "SukiSU 使用自定义提交（$BRANCH），跳过管理器版本对齐"
-              elif [ -n "$KSU_COMMIT" ]; then
-                if ! git -C KernelSU fetch origin "$KSU_COMMIT" 2>/dev/null; then
-                  echo "官方构建提交 $KSU_COMMIT 已存在于本地克隆，跳过 fetch"
+              # 2026-12-19 移植上游：SukiSU-Nova 上游主仓迁至自建 Gitea（旧的 GitHub
+              # SukiSU-Ultra → SukiSU-Nova 镜像停在 11-17，已不是最新）。改为直接从
+              # 上游 Gitea 拉取（sparse: kernel uapi），等价 kernel/setup.sh 的挂载，
+              # 避免全量 clone；版本计数也改由上游 API 查询。
+              SUKISU_REPO="https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git"
+              SUKISU_API="https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU"
+              clone_sukisu() {
+                local ref="$1"
+                rm -rf KernelSU
+                if git clone --depth 1 --single-branch --no-tags --filter=blob:none --sparse \
+                    -b "$ref" "$SUKISU_REPO" KernelSU 2>/dev/null \
+                    && git -C KernelSU sparse-checkout set kernel uapi; then
+                  return 0
                 fi
-                if ! git -C KernelSU cat-file -e "$KSU_COMMIT^{commit}" 2>/dev/null; then
-                  echo "::error::官方构建提交 $KSU_COMMIT 不在 KernelSU 仓库中，无法对齐版本来源"
+                rm -rf KernelSU
+                mkdir -p KernelSU
+                git -C KernelSU init -q
+                git -C KernelSU remote add origin "$SUKISU_REPO"
+                git -C KernelSU sparse-checkout init --cone
+                git -C KernelSU sparse-checkout set kernel uapi
+                if git -C KernelSU fetch --depth 1 --no-tags --filter=blob:none origin "$ref" 2>/dev/null; then
+                  git -C KernelSU checkout -q --detach FETCH_HEAD
+                  return 0
+                fi
+                rm -rf KernelSU
+                git clone --filter=blob:none --no-checkout --no-tags "$SUKISU_REPO" KernelSU
+                git -C KernelSU sparse-checkout init --cone
+                git -C KernelSU sparse-checkout set kernel uapi
+                git -C KernelSU checkout -q --detach "$ref"
+              }
+              for attempt in 1 2 3; do
+                if clone_sukisu "$BRANCH"; then
+                  break
+                fi
+                if [ "$attempt" -eq 3 ]; then
+                  echo "::error::拉取 SukiSU ($BRANCH) 失败"
                   exit 1
                 fi
-                if [ "$BRANCH" = "-s builtin" ]; then
-                  KSU_VERSION_SOURCE="KernelSU/kernel/Makefile"
-                else
-                  KSU_VERSION_SOURCE="KernelSU/kernel/Kbuild"
-                fi
-                if ! sed -i -E "s|^(REPO_BRANCH[[:space:]]*[:?+]?=)[[:space:]]*main[[:space:]]*\$|\1 $KSU_COMMIT|" "$KSU_VERSION_SOURCE"; then
-                  echo "::error::改写 $KSU_VERSION_SOURCE 的 REPO_BRANCH 失败，无法对齐管理器版本"
-                  exit 1
-                fi
-                if ! grep -qE "^REPO_BRANCH[[:space:]]*[:?+]?=[[:space:]]*$KSU_COMMIT[[:space:]]*\$" "$KSU_VERSION_SOURCE"; then
-                  echo "::error::未能在 $KSU_VERSION_SOURCE 中对齐 REPO_BRANCH（上游结构可能已变化），无法对齐管理器版本"
-                  exit 1
-                fi
-                echo "SukiSU 内核侧版本来源已对齐官方上传构建提交 $KSU_COMMIT (KSU 版本 $((40000 + $(git -C KernelSU rev-list --count "$KSU_COMMIT") - 2815)))"
+                echo "::warning::拉取 SukiSU ($BRANCH) 失败（第 $attempt/3 次），10 秒后重试..."
+                sleep 10
+              done
+
+              # 挂载到内核驱动树（等价于上游 kernel/setup.sh，避免其全量 git clone）
+              DRIVER_DIR="$KERNEL_ROOT/common/drivers"
+              ln -sfn "$(realpath --relative-to="$DRIVER_DIR" "$KERNEL_ROOT/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
+              grep -q "obj-.*CONFIG_KSU.*kernelsu/" "$DRIVER_DIR/Makefile" || \
+                printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVER_DIR/Makefile"
+              if ! grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"; then
+                sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"
               fi
+
+              # 通过上游 API 查询提交计数与最新正式标签，避免浅克隆依赖完整历史，
+              # 同时固定进 version.mk / Kbuild，防止编译期触发 fetch --unshallow 或重复请求上游。
+              SUKISU_COUNT_REF="main"
+              if [ -n "$KSU_COMMIT" ] && [ "$BRANCH" != "main" ] && [ "$BRANCH" != "builtin" ]; then
+                echo "SukiSU 使用自定义提交（$BRANCH），跳过管理器版本对齐"
+                SUKISU_COUNT_REF="$BRANCH"
+              elif [ -n "$KSU_COMMIT" ]; then
+                SUKISU_COUNT_REF="$KSU_COMMIT"
+              fi
+              SUKISU_HDR=$(mktemp)
+              if curl -fsSL --retry 3 --retry-delay 3 --max-time 30 -G \
+                  --data-urlencode "sha=$SUKISU_COUNT_REF" --data "limit=1" \
+                  -D "$SUKISU_HDR" -o /dev/null "$SUKISU_API/commits"; then
+                SUKISU_MAIN_COMMIT_COUNT=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | tail -n 1)
+              else
+                SUKISU_MAIN_COMMIT_COUNT=""
+              fi
+              rm -f "$SUKISU_HDR"
+              if [ -n "$KSU_COMMIT" ] && { [ "$BRANCH" = "main" ] || [ "$BRANCH" = "builtin" ]; }; then
+                if ! [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+                  echo "::error::无法从 SukiSU 上游 API 验证提交 $KSU_COMMIT"
+                  exit 1
+                fi
+                echo "SukiSU 内核版本由上游按 main 提交数计算（$((30000 + SUKISU_MAIN_COMMIT_COUNT + 996))），与管理器 $KSU_COMMIT 一致"
+              fi
+              SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/releases/latest" 2>/dev/null \
+                | grep -o '"tag_name":"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              if [ -z "$SUKISU_RELEASE_TAG" ]; then
+                SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/tags?limit=10" 2>/dev/null \
+                  | grep -o '"name":"v[0-9][^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              fi
+              if [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+                echo "SUKISU_MAIN_COMMIT_COUNT=$SUKISU_MAIN_COMMIT_COUNT" >> "$GITHUB_ENV"
+              fi
+              export SUKISU_MAIN_COMMIT_COUNT SUKISU_RELEASE_TAG
               bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU sukisu
               ;;
             "BakaSU")
@@ -1211,6 +1266,32 @@ jobs:
               echo "CONFIG_KPM=y" >> "$DEFCONFIG"
               grep -qx 'CONFIG_KPM=y' "$DEFCONFIG" || { echo "::error::CONFIG_KPM=y 写入 defconfig 失败"; exit 1; }
               echo "已启用 KPM：CONFIG_KPM=y 已写入 defconfig"
+            fi
+          fi
+
+          # 2026-12-19 移植上游 SukiSU-Nova 结构适配：
+          #  - ksu_avc_has_perm_compat 的 KSU_COMPAT_HAS_SELINUX_STATE 守卫按内核版本收敛
+          #  - builtin unity 对象在非 debug 配置下被强制 -g0（内核启用 gendwarfksyms 时
+          #    core/init.o 需要 DWARF），Clang 19+ 还会追加 -std=gnu23/gnu2y 导致 BTF
+          #    重复类型 ID（resolve_btfids --fatal_warnings），统一回 gnu11。
+          if [ "${{ inputs.ksu_variant }}" == "SukiSU" ]; then
+            UTIL_H="KernelSU/kernel/include/util.h"
+            if [ -f "$UTIL_H" ] && grep -q 'avc_has_perm(&selinux_state, __VA_ARGS__)' "$UTIL_H"; then
+              sed -i -E 's|^#if defined\(KSU_COMPAT_HAS_SELINUX_STATE\)$|#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0) \&\& defined(KSU_COMPAT_HAS_SELINUX_STATE)|' "$UTIL_H"
+              echo "已修正 SukiSU builtin 的 ksu_avc_has_perm_compat 版本守卫"
+            fi
+
+            CFLAGS_MK="KernelSU/kernel/kbuild-config/cflags.mk"
+            if [ -f "$CFLAGS_MK" ]; then
+              if grep -qF 'CFLAGS_core/init.o += -g0' "$CFLAGS_MK" \
+                && ! grep -qF 'CFLAGS_core/init.o += $(DEBUG_CFLAGS)' "$CFLAGS_MK"; then
+                sed -i '/^endif # CONFIG_KSU_DEBUG$/a CFLAGS_core/init.o += $(DEBUG_CFLAGS)' "$CFLAGS_MK"
+                echo "已为 SukiSU unity 对象恢复内核 DWARF 调试信息"
+              fi
+              if grep -qE '^[[:space:]]*CFLAGS_core/init\.o[[:space:]]*\+=[[:space:]]*\$\(call cc-option,[[:space:]]*-std=gnu(17|2[3xy])\)' "$CFLAGS_MK"; then
+                sed -i -E '/^[[:space:]]*CFLAGS_core\/init\.o[[:space:]]*\+=[[:space:]]*\$\(call cc-option,[[:space:]]*-std=gnu(17|2[3xy])\)/d' "$CFLAGS_MK"
+                echo "已将 SukiSU unity 对象 C 标准限制为 gnu11（避免 C23 bool 触发 BTF 重复类型 ID）"
+              fi
             fi
           fi
 
