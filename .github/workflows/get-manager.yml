@@ -45,6 +45,9 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
+      - name: 检出脚本仓库
+        uses: actions/checkout@v7
+
       - name: 安装依赖
         run: |
           sudo apt-get update
